@@ -145,3 +145,14 @@ def test_tts_cache_lru_eviction():
     assert "k3" in service._cache
 
 
+def test_default_english_voice_is_jenny():
+    from bot.core.config import Settings
+    from bot.services.tts_service import LANGUAGE_VOICE_MAP
+
+    assert LANGUAGE_VOICE_MAP["en"] == "en-US-JennyNeural"
+    assert Settings(_env_file=None).tts_voice == "en-US-JennyNeural"
+    service = TTSService(voice="en-US-JennyNeural")
+    assert service.get_voice_for_language("en") == "en-US-JennyNeural"
+    assert service.get_voice_for_language("en-US") == "en-US-JennyNeural"
+
+

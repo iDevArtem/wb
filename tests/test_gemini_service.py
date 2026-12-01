@@ -423,3 +423,72 @@ async def test_analyze_text_preserves_real_spelling_corrected_from():
     assert result.corrected_from == "I'm not doign it!"
 
 
+@pytest.mark.asyncio
+async def test_synthesize_speech_audio_omits_thinking_config_and_deduplicates_pool():
+    mock_client = MagicMock()
+    mock_models = MagicMock()
+    mock_client.aio.models = mock_models
+
+    part = MagicMock()
+    part.inline_data.data = b"RIFF\x00\x00\x00\x00WAVEfmt "
+    part.inline_data.mime_type = "audio/wav"
+    resp = MagicMock()
+    resp.candidates = [MagicMock(content=MagicMock(parts=[part]))]
+
+    seen_calls = []
+
+    async def mock_generate_content(model, contents, config):
+        seen_calls.append((model, config.thinking_config))
+        if model == "gemini-2.5-flash-preview-tts":
+            raise errors.APIError(429, {"error": {"message": "RESOURCE_EXHAUSTED"}})
+        return resp
+
+    mock_models.generate_content = AsyncMock(side_effect=mock_generate_content)
+
+    service = GeminiService(api_key="test_key")
+    service._clients = [mock_client]
+
+    audio = await service.synthesize_speech_audio(
+        text="cat",
+        voice_name="Kore",
+        model="gemini-2.5-flash-preview-tts",
+    )
+
+    assert audio == b"RIFF\x00\x00\x00\x00WAVEfmt "
+    assert [m for m, _ in seen_calls] == [
+        "gemini-2.5-flash-preview-tts",
+        "gemini-3.1-flash-tts-preview",
+    ]
+    assert all(tc is None for _, tc in seen_calls)
+
+
+@pytest.mark.asyncio
+async def test_synthesize_speech_audio_wraps_raw_pcm_in_wav():
+    import io
+    import wave
+
+    mock_client = MagicMock()
+    mock_models = MagicMock()
+    mock_client.aio.models = mock_models
+
+    raw_pcm = b"\x00\x01" * 240  # 240 16-bit mono samples
+    part = MagicMock()
+    part.inline_data.data = raw_pcm
+    part.inline_data.mime_type = "audio/L16;codec=pcm;rate=24000"
+    resp = MagicMock()
+    resp.candidates = [MagicMock(content=MagicMock(parts=[part]))]
+    mock_models.generate_content = AsyncMock(return_value=resp)
+
+    service = GeminiService(api_key="test_key")
+    service._clients = [mock_client]
+
+    audio = await service.synthesize_speech_audio(text="cat", voice_name="Kore")
+
+    assert audio.startswith(b"RIFF")
+    with wave.open(io.BytesIO(audio), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.readframes(wf.getnframes()) == raw_pcm
+
+

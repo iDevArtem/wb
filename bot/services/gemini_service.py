@@ -1,5 +1,8 @@
 import asyncio
+import io
 import logging
+import re
+import wave
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
@@ -274,12 +277,14 @@ class GeminiService:
         contents: any,
         config: types.GenerateContentConfig,
         custom_pool: list[str] | None = None,
+        disable_thinking: bool = True,
     ) -> types.GenerateContentResponse:
         clients = self._ensure_clients()
         models = custom_pool or self._get_models_pool()
 
-        # Ensure thinking mode is disabled by default for low latency and quota saving
-        if config.thinking_config is None:
+        # Ensure thinking mode is disabled by default for text models (not supported by TTS/audio-only models)
+        is_audio_only = bool(config.response_modalities and "AUDIO" in config.response_modalities)
+        if disable_thinking and not is_audio_only and config.thinking_config is None:
             config.thinking_config = types.ThinkingConfig(thinking_budget=0)
 
         last_error: Exception | None = None
@@ -452,6 +457,27 @@ class GeminiService:
             raise GeminiServiceError("Gemini API returned an empty response for examples")
         return WordExamplesResponse.model_validate_json(response.text)
 
+    @staticmethod
+    def _wrap_pcm_as_wav(audio_bytes: bytes, mime_type: str | None) -> bytes:
+        """Wrap raw linear PCM audio (e.g. audio/L16;codec=pcm;rate=24000) into a playable WAV container."""
+        if audio_bytes.startswith((b"RIFF", b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"OggS", b"fLaC")):
+            return audio_bytes
+
+        mime_lower = (mime_type or "").lower()
+        if "pcm" not in mime_lower and "l16" not in mime_lower:
+            return audio_bytes
+
+        rate_match = re.search(r"rate=(\d+)", mime_lower)
+        sample_rate = int(rate_match.group(1)) if rate_match else 24000
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(audio_bytes)
+        return buf.getvalue()
+
     async def synthesize_speech_audio(
         self,
         text: str,
@@ -460,7 +486,7 @@ class GeminiService:
     ) -> bytes:
         """
         Synthesize neural speech using Gemini TTS model (e.g. gemini-2.5-flash-preview-tts).
-        Returns raw audio bytes.
+        Returns playable audio bytes (wrapping raw PCM in WAV if needed).
         """
         chosen_voice = voice_name or settings.gemini_tts_voice
         chosen_model = model or settings.gemini_tts_model
@@ -476,16 +502,23 @@ class GeminiService:
             ),
         )
 
+        tts_pool = list(dict.fromkeys([
+            chosen_model,
+            "gemini-2.5-flash-preview-tts",
+            "gemini-3.1-flash-tts-preview",
+        ]))
         response = await self._generate_content_with_fallback(
             contents=prompt,
             config=config,
-            custom_pool=[chosen_model, "gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts-preview"],
+            custom_pool=tts_pool,
+            disable_thinking=False,
         )
 
         if response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
             for part in response.candidates[0].content.parts:
                 if getattr(part, "inline_data", None) and getattr(part.inline_data, "data", None):
-                    return part.inline_data.data
+                    mime_type = getattr(part.inline_data, "mime_type", None)
+                    return self._wrap_pcm_as_wav(part.inline_data.data, mime_type)
 
         raise GeminiServiceError("No audio stream returned from Gemini TTS")
 

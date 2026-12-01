@@ -6,7 +6,7 @@ from bot.core.config import settings
 logger = logging.getLogger(__name__)
 
 LANGUAGE_VOICE_MAP = {
-    "en": "en-US-AriaNeural",
+    "en": "en-US-JennyNeural",
     "es": "es-ES-ElviraNeural",
     "fr": "fr-FR-DeniseNeural",
     "de": "de-DE-KatjaNeural",
