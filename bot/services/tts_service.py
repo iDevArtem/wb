@@ -1,9 +1,15 @@
 import io
 import logging
+import socket
+import time
+import aiohttp
 import edge_tts
 from bot.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+EDGE_TTS_CONNECT_TIMEOUT = 5
+EDGE_TTS_RECEIVE_TIMEOUT = 15
 
 LANGUAGE_VOICE_MAP = {
     "en": "en-US-JennyNeural",
@@ -39,11 +45,21 @@ class TTSService:
 
     async def _synthesize_edge(self, clean_text: str, voice: str) -> bytes:
         logger.debug("Generating TTS audio with Edge-TTS for text: '%s' with voice: %s", clean_text, voice)
-        communicate = edge_tts.Communicate(text=clean_text, voice=voice)
-        audio_buffer = io.BytesIO()
-        async for chunk in communicate.stream():
-            if chunk.get("type") == "audio" and "data" in chunk:
-                audio_buffer.write(chunk["data"])
+        connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        try:
+            communicate = edge_tts.Communicate(
+                text=clean_text,
+                voice=voice,
+                connector=connector,
+                connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
+                receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT,
+            )
+            audio_buffer = io.BytesIO()
+            async for chunk in communicate.stream():
+                if chunk.get("type") == "audio" and "data" in chunk:
+                    audio_buffer.write(chunk["data"])
+        finally:
+            await connector.close()
         audio_buffer.seek(0)
         audio_bytes = audio_buffer.getvalue()
         if not audio_bytes:
@@ -86,20 +102,30 @@ class TTSService:
         fallback_func = (lambda t: self._synthesize_edge(t, voice)) if is_gemini_primary else self._synthesize_gemini
 
         last_primary_err: Exception | None = None
+        t0 = time.monotonic()
         try:
             audio_bytes = await primary_func(clean_text)
             self._save_to_cache(cache_key, audio_bytes)
+            logger.info(
+                "TTS ok: engine=%s elapsed_ms=%d bytes=%d",
+                primary_name, int((time.monotonic() - t0) * 1000), len(audio_bytes),
+            )
             return io.BytesIO(audio_bytes)
         except Exception as primary_err:
             last_primary_err = primary_err
             logger.warning(
-                "Primary TTS engine '%s' failed for '%s': %s. Falling back to %s...",
-                primary_name, clean_text, primary_err, fallback_name
+                "Primary TTS engine '%s' failed for '%s' after %dms: %s. Falling back to %s...",
+                primary_name, clean_text, int((time.monotonic() - t0) * 1000), primary_err, fallback_name
             )
 
+        t1 = time.monotonic()
         try:
             audio_bytes = await fallback_func(clean_text)
             self._save_to_cache(cache_key, audio_bytes)
+            logger.info(
+                "TTS fallback ok: engine=%s elapsed_ms=%d bytes=%d",
+                fallback_name, int((time.monotonic() - t1) * 1000), len(audio_bytes),
+            )
             return io.BytesIO(audio_bytes)
         except Exception as fallback_err:
             logger.error(

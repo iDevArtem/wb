@@ -29,7 +29,9 @@ def test_settings_models_pool_parsing():
 def test_settings_default_models_pool():
     s = Settings(_env_file=None)
     assert s.gemini_models_pool == DEFAULT_MODELS_POOL
-    assert s.effective_models_pool[0] == "gemini-3.7-flash"
+    assert s.effective_models_pool[0] == "gemini-3.6-flash"
+    assert s.gemini_request_timeout_s == 20
+    assert s.gemini_force_ipv4 is True
 
 
 def test_settings_api_keys_parsing():
@@ -264,18 +266,20 @@ async def test_word_analysis_phonetics_uk_us():
     resp.text = valid_json
     mock_models.generate_content = AsyncMock(return_value=resp)
 
-    service = GeminiService(api_key="test_key", models_pool=["gemini-3.7-flash"])
+    service = GeminiService(api_key="test_key", models_pool=["gemini-3.6-flash"])
     service._clients = [mock_client]
 
     result = await service.analyze_text("schedule")
     assert result.transcription_uk == "/ˈʃɛdjuːl/"
     assert result.transcription_us == "/ˈskɛdʒuːl/"
 
-    # Verify thinking budget was set to 0 in config
+    # Verify minimal thinking level was set for Gemini 3.6 Flash
+    from google.genai import types as genai_types
     call_kwargs = mock_models.generate_content.call_args.kwargs
     config = call_kwargs["config"]
     assert config.thinking_config is not None
-    assert config.thinking_config.thinking_budget == 0
+    assert config.thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
+    assert config.temperature is None
 
 
 @pytest.mark.asyncio
@@ -490,5 +494,69 @@ async def test_synthesize_speech_audio_wraps_raw_pcm_in_wav():
         assert wf.getsampwidth() == 2
         assert wf.getframerate() == 24000
         assert wf.readframes(wf.getnframes()) == raw_pcm
+
+
+@pytest.mark.asyncio
+async def test_gemini_fallback_on_timeout_and_network_error():
+    import asyncio
+    import aiohttp
+
+    mock_client = MagicMock()
+    mock_models = MagicMock()
+    mock_client.aio.models = mock_models
+
+    valid_json = (
+        '{"canonical_word": "cat", "lemma": "cat", "pos": "noun", '
+        '"transcription": "/kæt/", "translation": "кот", '
+        '"corrected_from": null, "level": "A1", "definition": "A small animal.", "grammar_notes": [], "examples": [{"target": "a", "native": "b"}]}'
+    )
+    success_resp = MagicMock()
+    success_resp.text = valid_json
+
+    seen = []
+
+    async def mock_generate_content(model, contents, config):
+        seen.append((model, config.thinking_config))
+        if model == "gemini-3.6-flash":
+            raise asyncio.TimeoutError("request timed out")
+        if model == "gemini-3.8-flash":
+            raise aiohttp.ClientConnectionError("reset by peer")
+        return success_resp
+
+    mock_models.generate_content = AsyncMock(side_effect=mock_generate_content)
+
+    service = GeminiService(
+        api_key="test_key",
+        models_pool=["gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash"],
+    )
+    service._clients = [mock_client]
+
+    result = await service.analyze_text("кот")
+    assert result.canonical_word == "cat"
+    assert [m for m, _ in seen] == ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash"]
+
+    from google.genai import types as genai_types
+    assert seen[0][1].thinking_level == genai_types.ThinkingLevel.MINIMAL
+    assert seen[1][1].thinking_level == genai_types.ThinkingLevel.LOW
+    assert seen[2][1].thinking_budget == 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_client_uses_ipv4_connector_and_ms_timeout():
+    import socket
+
+    service = GeminiService(api_key="test_key", request_timeout_s=18, force_ipv4=True)
+    clients = service._ensure_clients()
+    try:
+        assert len(clients) == 1
+        http_opts = clients[0]._api_client._http_options
+        assert http_opts.timeout == 18_000
+        assert http_opts.aiohttp_client is not None
+        assert http_opts.aiohttp_client.connector._family == socket.AF_INET
+    finally:
+        await service.close()
+    assert service._clients == []
+    assert service._aiohttp_session is None
+
 
 

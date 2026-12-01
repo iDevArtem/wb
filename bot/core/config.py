@@ -2,12 +2,11 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_MODELS_POOL: list[str] = [
-    "gemini-3.7-flash",
+    "gemini-3.6-flash",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-2.5-flash",
     "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
 
@@ -19,10 +18,18 @@ class Settings(BaseSettings):
         default_factory=list,
         description="Optional list/comma-separated Gemini API keys for rotation",
     )
-    gemini_model: str = Field(default="gemini-3.7-flash", description="Primary Gemini model name")
+    gemini_model: str = Field(default="gemini-3.6-flash", description="Primary Gemini model name")
     gemini_models_pool: str | list[str] = Field(
         default_factory=lambda: list(DEFAULT_MODELS_POOL),
         description="Fallback pool of Gemini models",
+    )
+    gemini_request_timeout_s: int = Field(
+        default=20,
+        description="HTTP timeout in seconds for a single Gemini API request",
+    )
+    gemini_force_ipv4: bool = Field(
+        default=True,
+        description="Force IPv4 for Gemini API connections",
     )
     mongodb_url: str = Field(
         default="mongodb://localhost:27017",

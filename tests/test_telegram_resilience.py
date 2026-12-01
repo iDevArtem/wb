@@ -221,3 +221,49 @@ async def test_send_word_card_falls_back_to_card_without_audio(monkeypatch):
     last = bot.send_rich_message.await_args.kwargs["rich_message"]
     assert not last.media
     assert "<audio" not in last.html
+
+
+@pytest.mark.asyncio
+async def test_voice_quiz_answer_shows_and_cleans_status_message():
+    from bot.handlers import quiz_fsm
+    from bot.services.gemini_service import VoiceQuizEvaluation
+
+    user = User(tg_id=1, native_language="ru", target_language="en")
+    word = _word(canonical_word="cat", lemma="cat", translation="кот")
+    state = _state({
+        "current_word_id": str(word.id),
+        "canonical_word": "cat",
+        "lemma": "cat",
+        "mode": "voice_mode",
+        "attempts_left": 3,
+    })
+
+    bot = MagicMock()
+    bot.send_chat_action = AsyncMock()
+    bot.get_file = AsyncMock(return_value=MagicMock(file_path="voice/1.ogg"))
+    bot.download_file = AsyncMock()
+
+    status_msg = MagicMock()
+    status_msg.delete = AsyncMock()
+
+    msg = _msg()
+    msg.bot = bot
+    msg.voice = MagicMock(file_id="v1")
+    msg.delete = AsyncMock()
+    msg.answer = AsyncMock(return_value=status_msg)
+
+    words_col = MagicMock()
+    words_col.find_one = AsyncMock(return_value=word.to_mongo())
+
+    eval_res = VoiceQuizEvaluation(transcribed_text="cat", is_correct=True, feedback="Nice!")
+
+    with patch.object(quiz_fsm, "get_words_collection", return_value=words_col), \
+         patch.object(quiz_fsm.gemini_service, "evaluate_quiz_voice", AsyncMock(return_value=eval_res)), \
+         patch.object(quiz_fsm, "on_quiz_success", AsyncMock()) as on_ok:
+        await quiz_fsm.handle_quiz_voice_answer(msg, bot, user, state)
+
+    msg.answer.assert_awaited_once()
+    assert "⏳" in msg.answer.await_args.args[0]
+    status_msg.delete.assert_awaited_once()
+    on_ok.assert_awaited_once()
+

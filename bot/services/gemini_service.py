@@ -2,7 +2,10 @@ import asyncio
 import io
 import logging
 import re
+import socket
+import time
 import wave
+import aiohttp
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
@@ -225,6 +228,36 @@ def is_transient_server_error(e: Exception) -> bool:
     )
 
 
+def is_transient_network_error(e: Exception) -> bool:
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError, aiohttp.ClientError, ConnectionError, OSError)):
+        return True
+    err_str = str(e).upper()
+    return (
+        "TIMED OUT" in err_str
+        or "TIMEOUT" in err_str
+        or "SERVER DISCONNECTED" in err_str
+        or "CONNECTION RESET" in err_str
+    )
+
+
+_MINIMAL_THINKING_MODELS = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+)
+
+
+def build_thinking_config(model_name: str) -> types.ThinkingConfig:
+    """Return the lowest-latency supported ThinkingConfig for the given Gemini model."""
+    name = (model_name or "").lower()
+    if name.startswith("gemini-2.5"):
+        return types.ThinkingConfig(thinking_budget=0)
+    if any(m in name for m in _MINIMAL_THINKING_MODELS):
+        return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
+    return types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+
+
 class GeminiService:
     def __init__(
         self,
@@ -232,12 +265,17 @@ class GeminiService:
         model: str | None = None,
         models_pool: list[str] | None = None,
         api_keys: list[str] | None = None,
+        request_timeout_s: int | None = None,
+        force_ipv4: bool | None = None,
     ):
         self._single_key = api_key
         self._primary_model = model
         self._custom_pool = models_pool
         self._custom_keys = api_keys
+        self._request_timeout_s = request_timeout_s
+        self._force_ipv4 = force_ipv4
         self._clients: list[genai.Client] = []
+        self._aiohttp_session: aiohttp.ClientSession | None = None
 
     def _get_api_keys(self) -> list[str]:
         if self._custom_keys:
@@ -256,7 +294,7 @@ class GeminiService:
             pool = list(settings.effective_models_pool)
 
         # If a primary model was explicitly given and is not first, place it first
-        primary = self._primary_model or (pool[0] if pool else "gemini-3.5-flash-lite")
+        primary = self._primary_model or (pool[0] if pool else "gemini-3.6-flash")
         if primary in pool:
             pool.remove(primary)
             pool.insert(0, primary)
@@ -264,13 +302,55 @@ class GeminiService:
             pool.insert(0, primary)
         return pool
 
+    def _effective_timeout_s(self) -> int:
+        if self._request_timeout_s is not None:
+            return self._request_timeout_s
+        val = getattr(settings, "gemini_request_timeout_s", 20)
+        return int(val) if isinstance(val, (int, float)) else 20
+
+    def _effective_force_ipv4(self) -> bool:
+        if self._force_ipv4 is not None:
+            return self._force_ipv4
+        val = getattr(settings, "gemini_force_ipv4", True)
+        return bool(val) if isinstance(val, bool) else True
+
     def _ensure_clients(self) -> list[genai.Client]:
-        if not self._clients:
-            keys = self._get_api_keys()
-            if not keys:
-                raise ValueError("GEMINI_API_KEY is not configured in settings or environment.")
-            self._clients = [genai.Client(api_key=k) for k in keys]
+        if self._clients and (self._aiohttp_session is None or not self._aiohttp_session.closed):
+            return self._clients
+
+        keys = self._get_api_keys()
+        if not keys:
+            raise ValueError("GEMINI_API_KEY is not configured in settings or environment.")
+
+        http_kwargs: dict[str, object] = {}
+        timeout_s = self._effective_timeout_s()
+        if timeout_s > 0:
+            http_kwargs["timeout"] = int(timeout_s * 1000)
+
+        if self._effective_force_ipv4():
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                if self._aiohttp_session is None or self._aiohttp_session.closed:
+                    self._aiohttp_session = aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(family=socket.AF_INET, limit=0),
+                        trust_env=True,
+                    )
+                http_kwargs["aiohttp_client"] = self._aiohttp_session
+
+        http_options = types.HttpOptions(**http_kwargs) if http_kwargs else None
+        self._clients = [genai.Client(api_key=k, http_options=http_options) for k in keys]
         return self._clients
+
+    async def close(self) -> None:
+        """Close the shared IPv4 aiohttp session and reset cached clients."""
+        session = self._aiohttp_session
+        self._aiohttp_session = None
+        self._clients = []
+        if session is not None and not session.closed:
+            await session.close()
 
     async def _generate_content_with_fallback(
         self,
@@ -281,53 +361,90 @@ class GeminiService:
     ) -> types.GenerateContentResponse:
         clients = self._ensure_clients()
         models = custom_pool or self._get_models_pool()
+        timeout_s = self._effective_timeout_s()
 
-        # Ensure thinking mode is disabled by default for text models (not supported by TTS/audio-only models)
         is_audio_only = bool(config.response_modalities and "AUDIO" in config.response_modalities)
-        if disable_thinking and not is_audio_only and config.thinking_config is None:
-            config.thinking_config = types.ThinkingConfig(thinking_budget=0)
+        should_set_thinking = disable_thinking and not is_audio_only and config.thinking_config is None
 
         last_error: Exception | None = None
         hit_quota = False
 
         for client_idx, client in enumerate(clients):
             for model_name in models:
+                attempt_config = (
+                    config.model_copy(update={"thinking_config": build_thinking_config(model_name)})
+                    if should_set_thinking
+                    else config
+                )
+                t0 = time.monotonic()
                 try:
                     logger.debug("Attempting Gemini call with model: %s (key index: %d)", model_name, client_idx)
-                    response = await client.aio.models.generate_content(
+                    coro = client.aio.models.generate_content(
                         model=model_name,
                         contents=contents,
-                        config=config,
+                        config=attempt_config,
+                    )
+                    if timeout_s > 0:
+                        response = await asyncio.wait_for(coro, timeout=timeout_s + 2)
+                    else:
+                        response = await coro
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    usage = getattr(response, "usage_metadata", None)
+                    raw_thoughts = getattr(usage, "thoughts_token_count", None) if usage is not None else None
+                    thoughts_tokens = raw_thoughts if isinstance(raw_thoughts, int) else None
+                    logger.info(
+                        "Gemini call ok: model=%s key=#%d elapsed_ms=%d thoughts_tokens=%s",
+                        model_name,
+                        client_idx,
+                        elapsed_ms,
+                        thoughts_tokens,
                     )
                     return response
                 except Exception as e:
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
                     last_error = e
                     if is_rate_limit_error(e):
                         hit_quota = True
                         logger.warning(
-                            "Gemini model '%s' (key #%d) hit rate limit (429 RESOURCE_EXHAUSTED). Failing over to next model...",
+                            "Gemini model '%s' (key #%d) hit rate limit (429 RESOURCE_EXHAUSTED) after %dms. Failing over to next model...",
                             model_name,
                             client_idx,
+                            elapsed_ms,
                         )
                         await asyncio.sleep(0.5)
                         continue
                     elif is_model_unavailable_error(e):
                         logger.warning(
-                            "Gemini model '%s' (key #%d) is unavailable (404 NOT_FOUND). Failing over to next model...",
+                            "Gemini model '%s' (key #%d) is unavailable (404 NOT_FOUND) after %dms. Failing over to next model...",
                             model_name,
                             client_idx,
+                            elapsed_ms,
                         )
                         continue
                     elif is_transient_server_error(e):
                         logger.warning(
-                            "Gemini model '%s' (key #%d) returned transient server error (503/5xx). Retrying...",
+                            "Gemini model '%s' (key #%d) returned transient server error (503/5xx) after %dms. Retrying...",
                             model_name,
                             client_idx,
+                            elapsed_ms,
                         )
                         await asyncio.sleep(0.5)
                         continue
+                    elif is_transient_network_error(e):
+                        logger.warning(
+                            "Gemini model '%s' (key #%d) failed with timeout/network error (%s) after %dms. Failing over to next model...",
+                            model_name,
+                            client_idx,
+                            type(e).__name__,
+                            elapsed_ms,
+                        )
+                        continue
                     else:
-                        logger.exception("Gemini API call failed with unrecoverable error on model '%s'", model_name)
+                        logger.exception(
+                            "Gemini API call failed with unrecoverable error on model '%s' after %dms",
+                            model_name,
+                            elapsed_ms,
+                        )
                         raise GeminiServiceError(f"Ошибка Gemini API: {e}") from e
 
         # All models & keys exhausted
@@ -352,8 +469,6 @@ class GeminiService:
             response_mime_type="application/json",
             response_schema=WordAnalysis,
             system_instruction=get_word_analysis_prompt(native_lang, target_lang),
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
 
@@ -378,8 +493,6 @@ class GeminiService:
             response_mime_type="application/json",
             response_schema=WordAnalysis,
             system_instruction=get_word_analysis_prompt(native_lang, target_lang),
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
 
@@ -414,8 +527,6 @@ class GeminiService:
             response_mime_type="application/json",
             response_schema=VoiceQuizEvaluation,
             system_instruction=get_voice_quiz_prompt(native_lang, target_lang),
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
 
@@ -448,8 +559,6 @@ class GeminiService:
             response_mime_type="application/json",
             response_schema=WordExamplesResponse,
             system_instruction="You are an expert linguist. Generate 5 contextually diverse example sentences.",
-            temperature=0.7,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
         response = await self._generate_content_with_fallback(contents=prompt, config=config)

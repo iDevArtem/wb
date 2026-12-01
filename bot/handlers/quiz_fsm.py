@@ -4,6 +4,7 @@ import io
 import logging
 import random
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 from aiogram import Bot, F, Router
@@ -724,12 +725,21 @@ async def handle_quiz_voice_answer(
 
     await message.bot.send_chat_action(message.chat.id, "record_voice")
 
+    status_msg: Message | None = None
     try:
+        status_msg = await message.answer("⏳ " + t(user.native_language, "Проверяю произношение..."))
+    except Exception:
+        status_msg = None
+
+    try:
+        t_dl = time.monotonic()
         voice_file = await bot.get_file(message.voice.file_id)
         voice_stream = io.BytesIO()
         await bot.download_file(voice_file.file_path, destination=voice_stream)
         audio_bytes = voice_stream.getvalue()
+        download_ms = int((time.monotonic() - t_dl) * 1000)
 
+        t_gem = time.monotonic()
         eval_result = await gemini_service.evaluate_quiz_voice(
             audio_bytes=audio_bytes,
             target_canonical=canonical,
@@ -737,8 +747,9 @@ async def handle_quiz_voice_answer(
             native_lang=user.native_language,
             target_lang=user.target_language,
         )
+        gemini_ms = int((time.monotonic() - t_gem) * 1000)
 
-
+        t_reply = time.monotonic()
         if eval_result.is_correct:
             # We pass the feedback into a state variable so on_quiz_success can append it to the main message.
             # But simpler: just edit main message directly here, or pass to on_quiz_success.
@@ -760,6 +771,11 @@ async def handle_quiz_voice_answer(
             )
             if attempts_left <= 0:
                 await on_quiz_failure(message, user, word, state)
+        reply_ms = int((time.monotonic() - t_reply) * 1000)
+        logger.info(
+            "Voice quiz answer handled: word='%s' correct=%s download_ms=%d gemini_ms=%d reply_ms=%d",
+            canonical, eval_result.is_correct, download_ms, gemini_ms, reply_ms,
+        )
 
     except GeminiQuotaExhaustedError:
         logger.warning("Gemini quota exhausted during quiz voice evaluation")
@@ -780,6 +796,12 @@ async def handle_quiz_voice_answer(
             t(user.native_language, "⚠️ Произошла ошибка при проверке голосового ответа. Попробуйте еще раз."),
             parse_mode="HTML",
         )
+    finally:
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
 
 @router.message(QuizState.answering, F.text, ~F.text.startswith("/"))

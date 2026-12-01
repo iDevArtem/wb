@@ -2,6 +2,7 @@ from bot.core.i18n import t, TranslatedText
 import html
 import io
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction
@@ -10,6 +11,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message, InputRichMe
 import re
 from bson import ObjectId
 from bot.core.database import get_words_collection
+from bot.core.telegram_session import RETRYABLE_ERRORS, call_with_retry
 from bot.models.base import utc_now
 
 from bot.keyboards.inline import (
@@ -29,6 +31,55 @@ from bot.services.tts_service import tts_service
 logger = logging.getLogger(__name__)
 
 router = Router(name="word_input")
+
+MEDIA_RETRY_DELAY = 0.5
+
+
+async def _send_word_card(
+    bot: Bot,
+    chat_id: int,
+    *,
+    html_with_audio: str,
+    html_without_audio: str,
+    audio: io.BytesIO | None,
+    filename: str,
+    title: str,
+    performer: str,
+    reply_markup=None,
+) -> None:
+    """Send a rich word card with audio using retry, falling back to audio-less card on network timeout."""
+    if audio:
+        voice_file_input = BufferedInputFile(audio.getvalue(), filename=filename)
+        media = InputRichMessageMedia(
+            id="audio1",
+            media=InputMediaAudio(
+                media=voice_file_input,
+                title=title,
+                performer=performer,
+            ),
+        )
+        rich_msg = InputRichMessage(html=html_with_audio, media=[media])
+        try:
+            await call_with_retry(
+                bot.send_rich_message,
+                chat_id=chat_id,
+                rich_message=rich_msg,
+                reply_markup=reply_markup,
+                delay=MEDIA_RETRY_DELAY,
+            )
+            return
+        except RETRYABLE_ERRORS as exc:
+            logger.warning(
+                "Rich card with audio failed for '%s': %s. Sending card without audio...",
+                filename,
+                exc,
+            )
+
+    await bot.send_rich_message(
+        chat_id=chat_id,
+        rich_message=InputRichMessage(html=html_without_audio),
+        reply_markup=reply_markup,
+    )
 
 
 def _get_us_transcription(analysis: WordAnalysis | Word) -> str:
@@ -198,38 +249,23 @@ async def _send_duplicate_word_message(
     except Exception as e:
         logger.warning("TTS audio generation failed for duplicate word '%s': %s", word_data.canonical_word, e)
 
-    card_text = format_word_card(
-        word_data,
-        user.native_language,
-        include_audio=bool(tts_audio),
-        hide_translations=getattr(user, "hide_translations", True)
-    )
-    dup_text = (
-        f"{card_text}"
+    dup_suffix = (
         f"<i>{t(user.native_language, '💡 Ты уже учишь слово')}<br/>"
         f"{t(user.native_language, 'Интервал повторения:')} <b>{existing_word.interval}</b> {t(user.native_language, 'дн.')}</i><br/>"
     )
+    hide_trans = getattr(user, "hide_translations", True)
+    html_with_audio = format_word_card(word_data, user.native_language, include_audio=True, hide_translations=hide_trans) + dup_suffix
+    html_without_audio = format_word_card(word_data, user.native_language, include_audio=False, hide_translations=hide_trans) + dup_suffix
 
-    if tts_audio:
-        voice_file_input = BufferedInputFile(
-            tts_audio.getvalue(),
-            filename=f"{word_data.canonical_word}.mp3",
-        )
-        media = InputRichMessageMedia(
-            id="audio1",
-            media=InputMediaAudio(
-                media=voice_file_input,
-                title=_get_us_transcription(word_data),
-                performer=word_data.level or word_data.canonical_word
-            )
-        )
-        rich_msg = InputRichMessage(html=dup_text, media=[media])
-    else:
-        rich_msg = InputRichMessage(html=dup_text)
-
-    await message.bot.send_rich_message(
-        chat_id=message.chat.id,
-        rich_message=rich_msg,
+    await _send_word_card(
+        message.bot,
+        message.chat.id,
+        html_with_audio=html_with_audio,
+        html_without_audio=html_without_audio,
+        audio=tts_audio,
+        filename=f"{word_data.canonical_word}.mp3",
+        title=_get_us_transcription(word_data),
+        performer=word_data.level or word_data.canonical_word,
         reply_markup=get_word_card_keyboard(existing_word.id or "", user.native_language),
     )
 
@@ -255,6 +291,7 @@ async def handle_voice_input(
     await bot.send_chat_action(message.chat.id, ChatAction.RECORD_VOICE)
 
     try:
+        t_dl = time.monotonic()
         # Download voice directly into in-memory stream
         voice_file = await bot.get_file(message.voice.file_id)
         if not voice_file.file_path:
@@ -264,14 +301,17 @@ async def handle_voice_input(
         voice_stream = io.BytesIO()
         await bot.download_file(voice_file.file_path, destination=voice_stream)
         audio_bytes = voice_stream.getvalue()
+        download_ms = int((time.monotonic() - t_dl) * 1000)
 
         # Send in-memory audio/ogg directly to Gemini
+        t_gem = time.monotonic()
         analysis = await gemini_service.analyze_voice(
             audio_bytes=audio_bytes,
             mime_type="audio/ogg",
             native_lang=user.native_language,
             target_lang=user.target_language,
         )
+        gemini_ms = int((time.monotonic() - t_gem) * 1000)
 
         # Check duplicate
         existing = await check_existing_word(user, analysis.canonical_word)
@@ -287,11 +327,13 @@ async def handle_voice_input(
             return
 
         # Synthesize audio with edge-tts in memory with fallback
+        t_tts = time.monotonic()
         tts_audio: io.BytesIO | None = None
         try:
             tts_audio = await tts_service.generate_audio(analysis.canonical_word, target_lang=user.target_language)
         except Exception as e:
             logger.warning("TTS audio generation failed for voice input '%s': %s", analysis.canonical_word, e)
+        tts_ms = int((time.monotonic() - t_tts) * 1000)
 
         # Save to DB
         new_word = Word(
@@ -328,36 +370,23 @@ async def handle_voice_input(
         new_word.id = str(insert_res.inserted_id)
 
         # Send card text
-        card_text = format_word_card(
-            analysis,
-            user.native_language,
-            include_audio=bool(tts_audio),
-            hide_translations=getattr(user, "hide_translations", True)
-        )
-        if tts_audio:
-            voice_file_input = BufferedInputFile(
-                tts_audio.getvalue(),
-                filename=f"{analysis.canonical_word}.mp3",
-            )
-            media = InputRichMessageMedia(
-                id="audio1",
-                media=InputMediaAudio(
-                    media=voice_file_input,
-                    title=_get_us_transcription(analysis),
-                    performer=analysis.canonical_word
-                )
-            )
-            rich_msg = InputRichMessage(
-                html=card_text,
-                media=[media]
-            )
-        else:
-            rich_msg = InputRichMessage(html=card_text)
-
-        await message.bot.send_rich_message(
-            chat_id=message.chat.id,
-            rich_message=rich_msg,
+        t_tg = time.monotonic()
+        hide_trans = getattr(user, "hide_translations", True)
+        await _send_word_card(
+            message.bot,
+            message.chat.id,
+            html_with_audio=format_word_card(analysis, user.native_language, include_audio=True, hide_translations=hide_trans),
+            html_without_audio=format_word_card(analysis, user.native_language, include_audio=False, hide_translations=hide_trans),
+            audio=tts_audio,
+            filename=f"{analysis.canonical_word}.mp3",
+            title=_get_us_transcription(analysis),
+            performer=analysis.canonical_word,
             reply_markup=get_word_card_keyboard(new_word.id, user.native_language, is_pending=True),
+        )
+        telegram_ms = int((time.monotonic() - t_tg) * 1000)
+        logger.info(
+            "Voice word input handled: word='%s' download_ms=%d gemini_ms=%d tts_ms=%d telegram_ms=%d",
+            analysis.canonical_word, download_ms, gemini_ms, tts_ms, telegram_ms,
         )
         try:
             await message.delete()
@@ -417,11 +446,13 @@ async def handle_text_input(
     await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
     try:
+        t_gem = time.monotonic()
         analysis = await gemini_service.analyze_text(
             text,
             native_lang=user.native_language,
             target_lang=user.target_language,
         )
+        gemini_ms = int((time.monotonic() - t_gem) * 1000)
 
         # Check for duplicate after canonical/lemma analysis
         existing = await check_existing_word(user, analysis.canonical_word)
@@ -437,11 +468,13 @@ async def handle_text_input(
             return
 
         # In-memory neural TTS with fallback
+        t_tts = time.monotonic()
         tts_audio: io.BytesIO | None = None
         try:
             tts_audio = await tts_service.generate_audio(analysis.canonical_word, target_lang=user.target_language)
         except Exception as e:
             logger.warning("TTS audio generation failed for text input '%s': %s", analysis.canonical_word, e)
+        tts_ms = int((time.monotonic() - t_tts) * 1000)
 
         # Save to DB
         new_word = Word(
@@ -478,36 +511,23 @@ async def handle_text_input(
         new_word.id = str(insert_res.inserted_id)
 
         # Send voice and card
-        card_text = format_word_card(
-            analysis,
-            user.native_language,
-            include_audio=bool(tts_audio),
-            hide_translations=getattr(user, "hide_translations", True)
-        )
-        if tts_audio:
-            voice_file_input = BufferedInputFile(
-                tts_audio.getvalue(),
-                filename=f"{analysis.canonical_word}.mp3",
-            )
-            media = InputRichMessageMedia(
-                id="audio1",
-                media=InputMediaAudio(
-                    media=voice_file_input,
-                    title=_get_us_transcription(analysis),
-                    performer=analysis.canonical_word
-                )
-            )
-            rich_msg = InputRichMessage(
-                html=card_text,
-                media=[media]
-            )
-        else:
-            rich_msg = InputRichMessage(html=card_text)
-
-        await message.bot.send_rich_message(
-            chat_id=message.chat.id,
-            rich_message=rich_msg,
+        t_tg = time.monotonic()
+        hide_trans = getattr(user, "hide_translations", True)
+        await _send_word_card(
+            message.bot,
+            message.chat.id,
+            html_with_audio=format_word_card(analysis, user.native_language, include_audio=True, hide_translations=hide_trans),
+            html_without_audio=format_word_card(analysis, user.native_language, include_audio=False, hide_translations=hide_trans),
+            audio=tts_audio,
+            filename=f"{analysis.canonical_word}.mp3",
+            title=_get_us_transcription(analysis),
+            performer=analysis.canonical_word,
             reply_markup=get_word_card_keyboard(new_word.id or "", user.native_language, is_pending=True),
+        )
+        telegram_ms = int((time.monotonic() - t_tg) * 1000)
+        logger.info(
+            "Text word input handled: word='%s' gemini_ms=%d tts_ms=%d telegram_ms=%d",
+            analysis.canonical_word, gemini_ms, tts_ms, telegram_ms,
         )
         try:
             await message.delete()

@@ -156,3 +156,34 @@ def test_default_english_voice_is_jenny():
     assert service.get_voice_for_language("en-US") == "en-US-JennyNeural"
 
 
+@pytest.mark.asyncio
+async def test_edge_tts_uses_ipv4_connector_and_tight_timeouts():
+    import socket
+
+    service = TTSService(voice="en-US-JennyNeural")
+
+    with patch("bot.services.tts_service.settings") as mock_settings:
+        mock_settings.tts_engine = "edge"
+
+        with patch("bot.services.tts_service.edge_tts.Communicate") as mock_communicate:
+            mock_comm_instance = MagicMock()
+
+            async def successful_stream():
+                yield {"type": "audio", "data": b"fake-audio"}
+
+            mock_comm_instance.stream = successful_stream
+            mock_communicate.return_value = mock_comm_instance
+
+            result = await service.generate_audio("cat", target_lang="en")
+            assert result.getvalue() == b"fake-audio"
+
+            kwargs = mock_communicate.call_args.kwargs
+            assert kwargs["connect_timeout"] == 5
+            assert kwargs["receive_timeout"] == 15
+            connector = kwargs["connector"]
+            assert connector is not None
+            assert connector._family == socket.AF_INET
+            assert connector.closed is True
+
+
+

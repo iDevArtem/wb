@@ -23,6 +23,7 @@ from bot.handlers.settings import router as settings_router
 from bot.handlers.word_input import router as word_input_router
 from bot.middlewares.user import UserMiddleware
 from bot.scheduler.tasks import check_due_words_task
+from bot.services.gemini_service import gemini_service
 from bot.web.app import app as web_app
 
 logging.basicConfig(
@@ -190,6 +191,7 @@ async def main() -> None:
         except Exception:
             pass
         scheduler.shutdown(wait=False)
+        await gemini_service.close()
         await bot.session.close()
         await close_db()
         logger.info("Cleanup completed. Bot stopped.")
